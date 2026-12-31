@@ -1,0 +1,964 @@
+// =============================================================================
+// Coaching Platform — Version 1 database schema (PostgreSQL + Prisma 7)
+// Matches: "Version 1 — Starter Release" and "V1 Routing & Click-by-Click Guide"
+//
+// RULES THAT EVERY QUERY MUST FOLLOW
+//  1. Every tenant-owned table has tenantId. The value comes from the SESSION,
+//     never from the browser. Add it to every where / create / update.
+//  2. Money is whole taka (Int). Marks are Decimal(6,1).
+//  3. Dates without time use @db.Date (Asia/Dhaka calendar day).
+//  4. Extra constraints Prisma cannot express are in SCHEMA_NOTES.md (raw SQL).
+//
+// Assumption marked [CONFIRM] needs a decision from the buyer (see Guide, sec. 12).
+// =============================================================================
+
+generator client {
+  provider = "prisma-client"
+  output   = "../src/generated/prisma"
+}
+
+// Prisma 7: the connection URL lives in prisma.config.ts (see SCHEMA_NOTES.md),
+// not in this file.
+datasource db {
+  provider = "postgresql"
+}
+
+// ----------------------------------------------------------------------------
+// Enums
+// ----------------------------------------------------------------------------
+
+enum TenantStatus {
+  ACTIVE
+  SUSPENDED
+}
+
+enum Language {
+  BN
+  EN
+}
+
+enum UserRole {
+  SUPER_ADMIN
+  ADMIN
+  STUDENT
+}
+
+enum AdminRole {
+  MAIN_ADMIN
+  ADMIN
+}
+
+enum UserStatus {
+  ACTIVE
+  INACTIVE
+}
+
+enum Gender {
+  MALE
+  FEMALE
+  OTHER
+}
+
+enum CourseStatus {
+  DRAFT
+  PUBLISHED
+  ARCHIVED
+}
+
+enum BatchStatus {
+  ACTIVE
+  CLOSED
+}
+
+enum Weekday {
+  SAT
+  SUN
+  MON
+  TUE
+  WED
+  THU
+  FRI
+}
+
+enum ApplicationStatus {
+  NEW
+  APPROVED
+  REJECTED
+}
+
+enum EnquiryStatus {
+  NEW
+  CONTACTED
+  INTERESTED
+  NOT_INTERESTED
+  CONVERTED
+}
+
+enum EnrolmentStatus {
+  ACTIVE
+  COMPLETED
+  DROPPED
+}
+
+enum FeeKind {
+  ADMISSION
+  MONTHLY
+  COURSE
+  EXAM
+  MATERIAL
+  OTHER
+}
+
+enum DiscountType {
+  FIXED
+  PERCENT
+}
+
+enum DiscountScope {
+  ALL_FEES // [CONFIRM] also applies to future monthly lines
+  ONE_LINE
+}
+
+enum PaymentMethod {
+  CASH
+  BANK
+  BKASH
+  NAGAD
+}
+
+enum PaymentStatus {
+  PENDING
+  VERIFIED
+  REJECTED
+  VOIDED
+}
+
+enum AttendanceStatus {
+  PRESENT
+  ABSENT
+  LATE
+  LEAVE
+}
+
+enum ExamStatus {
+  DRAFT
+  PUBLISHED
+}
+
+enum NoticeCategory {
+  GENERAL
+  EXAM
+  FEE
+  HOLIDAY
+  ADMISSION
+}
+
+enum NoticeAudience {
+  PUBLIC
+  ALL_STUDENTS
+  COURSES
+  BATCHES
+}
+
+enum NoticeStatus {
+  DRAFT
+  PUBLISHED // includes "scheduled": visible only when publishAt <= now
+}
+
+enum ImportStatus {
+  CHECKED
+  COMMITTED
+  FAILED
+  CANCELLED
+}
+
+// ----------------------------------------------------------------------------
+// Platform and tenant
+// ----------------------------------------------------------------------------
+
+model Tenant {
+  id                  String       @id @default(cuid())
+  name                String
+  slug                String       @unique
+  host                String?      @unique // public host name -> this tenant (Guide 3.1)
+  status              TenantStatus @default(ACTIVE)
+  suspendedReason     String?
+  defaultLanguage     Language     @default(BN)
+  studentIdPrefix     String       @db.VarChar(5) // locked after the first student
+  logoUrl             String?
+  bannerUrl           String?
+  brandColor          String?
+  phone               String?
+  email               String?
+  address             String?
+  mapLink             String?
+  openingHours        String?
+  aboutText           String?
+  facilitiesText      String?
+  paymentInstructions String? // shown on /admission and /student/payments
+  createdAt           DateTime     @default(now())
+  updatedAt           DateTime     @updatedAt
+
+  users              User[]
+  faqItems           FaqItem[]
+  classLevels        ClassLevel[]
+  programs           Program[]
+  courseTypes        CourseType[]
+  subjects           Subject[]
+  courses            Course[]
+  courseSubjects     CourseSubject[]
+  batches            Batch[]
+  routineSlots       RoutineSlot[]
+  students           Student[]
+  applications       Application[]
+  applicationCourses ApplicationCourse[]
+  enquiries          Enquiry[]
+  enquiryNotes       EnquiryNote[]
+  enrolments         Enrolment[]
+  feeLines           FeeLine[]
+  discounts          Discount[]
+  payments           Payment[]
+  paymentAllocations PaymentAllocation[]
+  attendanceSheets   AttendanceSheet[]
+  attendances        Attendance[]
+  exams              Exam[]
+  examResults        ExamResult[]
+  notices            Notice[]
+  noticeTargets      NoticeTarget[]
+  noticeReads        NoticeRead[]
+  importJobs         ImportJob[]
+  auditLogs          AuditLog[]
+  counters           Counter[]
+
+  @@map("tenants")
+}
+
+model FaqItem {
+  id        String @id @default(cuid())
+  tenantId  String
+  tenant    Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  question  String
+  answer    String
+  sortOrder Int    @default(0)
+
+  @@index([tenantId, sortOrder])
+  @@map("faq_items")
+}
+
+// ----------------------------------------------------------------------------
+// Accounts and sessions
+// ----------------------------------------------------------------------------
+
+model User {
+  id                 String     @id @default(cuid())
+  tenantId           String? // null only for SUPER_ADMIN
+  tenant             Tenant?    @relation(fields: [tenantId], references: [id], onDelete: Restrict)
+  role               UserRole
+  adminRole          AdminRole? // set only when role = ADMIN
+  name               String // students use this too (no separate student name)
+  email              String?
+  mobile             String? // students: unique per tenant (Guide 5.6)
+  passwordHash       String
+  mustChangePassword Boolean    @default(true)
+  status             UserStatus @default(ACTIVE)
+  failedLoginCount   Int        @default(0)
+  lockedUntil        DateTime?
+  lastLoginAt        DateTime?
+  twoFactorSecretEnc String? // optional, Super Admin (Guide 12, decision 5)
+  createdAt          DateTime   @default(now())
+  updatedAt          DateTime   @updatedAt
+
+  student         Student?
+  sessions        Session[]
+  recordedPay     Payment[]         @relation("PaymentRecordedBy")
+  verifiedPay     Payment[]         @relation("PaymentVerifiedBy")
+  voidedPay       Payment[]         @relation("PaymentVoidedBy")
+  reviewedApps    Application[]     @relation("ApplicationReviewedBy")
+  enquiryNotes    EnquiryNote[]
+  discountsGiven  Discount[]
+  sheetsSaved     AttendanceSheet[]
+  attendanceMarks Attendance[]
+  examsPublished  Exam[]
+  noticesCreated  Notice[]
+  noticeReads     NoticeRead[]
+  importJobs      ImportJob[]
+  auditEntries    AuditLog[]
+
+  @@unique([tenantId, email])
+  @@unique([tenantId, mobile])
+  @@index([tenantId, role, status])
+  @@index([tenantId, name])
+  @@map("users")
+}
+
+model Session {
+  id         String   @id @default(cuid())
+  userId     String
+  user       User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  tokenHash  String   @unique
+  expiresAt  DateTime
+  lastSeenAt DateTime @default(now())
+  ip         String?
+  userAgent  String?
+  createdAt  DateTime @default(now())
+
+  @@index([userId])
+  @@index([expiresAt])
+  @@map("sessions")
+}
+
+// ----------------------------------------------------------------------------
+// Course setup
+// ----------------------------------------------------------------------------
+
+model ClassLevel {
+  id        String  @id @default(cuid())
+  tenantId  String
+  tenant    Tenant  @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  name      String
+  sortOrder Int     @default(0)
+  isHidden  Boolean @default(false)
+
+  courses  Course[]
+  subjects Subject[]
+
+  @@unique([tenantId, name])
+  @@map("class_levels")
+}
+
+model Program {
+  id        String  @id @default(cuid())
+  tenantId  String
+  tenant    Tenant  @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  name      String
+  sortOrder Int     @default(0)
+  isHidden  Boolean @default(false)
+
+  courses Course[]
+
+  @@unique([tenantId, name])
+  @@map("programs")
+}
+
+model CourseType {
+  id        String  @id @default(cuid())
+  tenantId  String
+  tenant    Tenant  @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  name      String
+  sortOrder Int     @default(0)
+  isHidden  Boolean @default(false)
+
+  courses Course[]
+
+  @@unique([tenantId, name])
+  @@map("course_types")
+}
+
+model Subject {
+  id           String      @id @default(cuid())
+  tenantId     String
+  tenant       Tenant      @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  name         String
+  classLevelId String?
+  classLevel   ClassLevel? @relation(fields: [classLevelId], references: [id], onDelete: SetNull)
+  isHidden     Boolean     @default(false)
+
+  courses CourseSubject[]
+
+  @@unique([tenantId, classLevelId, name])
+  @@map("subjects")
+}
+
+model Course {
+  id               String       @id @default(cuid())
+  tenantId         String
+  tenant           Tenant       @relation(fields: [tenantId], references: [id], onDelete: Restrict)
+  title            String
+  slug             String
+  classLevelId     String
+  classLevel       ClassLevel   @relation(fields: [classLevelId], references: [id], onDelete: Restrict)
+  programId        String?
+  program          Program?     @relation(fields: [programId], references: [id], onDelete: SetNull)
+  courseTypeId     String?
+  courseType       CourseType?  @relation(fields: [courseTypeId], references: [id], onDelete: SetNull)
+  shortDescription String       @db.VarChar(200)
+  description      String?
+  bannerUrl        String?
+  status           CourseStatus @default(DRAFT)
+  isFeatured       Boolean      @default(false) // max 6, checked in the app
+  sortOrder        Int          @default(0)
+
+  // Fee lines (whole taka). Changing these affects only NEW enrolments / future dues.
+  admissionFee Int @default(0)
+  monthlyFee   Int @default(0)
+  courseFee    Int @default(0)
+  examFee      Int @default(0)
+  materialFee  Int @default(0)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  subjects     CourseSubject[]
+  batches      Batch[]
+  enrolments   Enrolment[]
+  exams        Exam[]
+  enquiries    Enquiry[]
+  appCourses   ApplicationCourse[]
+  noticeTarget NoticeTarget[]
+
+  @@unique([tenantId, slug])
+  @@index([tenantId, status, isFeatured])
+  @@index([tenantId, classLevelId])
+  @@map("courses")
+}
+
+model CourseSubject {
+  tenantId  String
+  tenant    Tenant  @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  courseId  String
+  course    Course  @relation(fields: [courseId], references: [id], onDelete: Cascade)
+  subjectId String
+  subject   Subject @relation(fields: [subjectId], references: [id], onDelete: Cascade)
+
+  @@id([courseId, subjectId])
+  @@index([tenantId])
+  @@map("course_subjects")
+}
+
+model Batch {
+  id           String      @id @default(cuid())
+  tenantId     String
+  tenant       Tenant      @relation(fields: [tenantId], references: [id], onDelete: Restrict)
+  courseId     String
+  course       Course      @relation(fields: [courseId], references: [id], onDelete: Restrict)
+  name         String
+  startDate    DateTime?   @db.Date
+  endDate      DateTime?   @db.Date
+  teacherNames String? // plain text in V1; teacher accounts come in V1.3
+  capacity     Int? // warning only, never blocks
+  status       BatchStatus @default(ACTIVE)
+  createdAt    DateTime    @default(now())
+  updatedAt    DateTime    @updatedAt
+
+  routineSlots     RoutineSlot[]
+  enrolments       Enrolment[]
+  attendanceSheets AttendanceSheet[]
+  attendances      Attendance[]
+  exams            Exam[]
+  appCourses       ApplicationCourse[]
+  noticeTargets    NoticeTarget[]
+
+  @@unique([tenantId, courseId, name])
+  @@index([tenantId, status])
+  @@map("batches")
+}
+
+model RoutineSlot {
+  id          String  @id @default(cuid())
+  tenantId    String
+  tenant      Tenant  @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  batchId     String
+  batch       Batch   @relation(fields: [batchId], references: [id], onDelete: Cascade)
+  day         Weekday
+  startMinute Int // minutes after midnight, 0..1439
+  endMinute   Int // must be > startMinute (check constraint in notes)
+  subject     String
+  teacherName String
+  room        String?
+
+  @@index([tenantId, batchId, day])
+  @@index([tenantId, teacherName, day])
+  @@map("routine_slots")
+}
+
+// ----------------------------------------------------------------------------
+// Students, applications, enquiries
+// ----------------------------------------------------------------------------
+
+model Student {
+  id                 String    @id @default(cuid())
+  tenantId           String
+  tenant             Tenant    @relation(fields: [tenantId], references: [id], onDelete: Restrict)
+  userId             String    @unique
+  user               User      @relation(fields: [userId], references: [id], onDelete: Restrict)
+  studentCode        String // e.g. ABC-27-0001 (login ID)
+  dateOfBirth        DateTime? @db.Date
+  gender             Gender?
+  classOrSchool      String?
+  address            String?
+  photoUrl           String?
+  guardianName       String
+  guardianMobile     String // may repeat across siblings
+  resultPinEnc       String // 6-digit PIN, stored ENCRYPTED (viewable by admin/student)
+  deactivatedAt      DateTime?
+  deactivationReason String?
+  createdAt          DateTime  @default(now())
+  updatedAt          DateTime  @updatedAt
+
+  enrolments   Enrolment[]
+  examResults  ExamResult[]
+  payments     Payment[]
+  applications Application[]
+  enquiries    Enquiry[]
+
+  @@unique([tenantId, studentCode])
+  @@index([tenantId, guardianMobile])
+  @@map("students")
+}
+
+model Application {
+  id             String            @id @default(cuid())
+  tenantId       String
+  tenant         Tenant            @relation(fields: [tenantId], references: [id], onDelete: Restrict)
+  reference      String // APP-2027-0042
+  status         ApplicationStatus @default(NEW)
+  studentName    String
+  classOrSchool  String?
+  studentMobile  String?
+  guardianName   String
+  guardianMobile String
+  address        String?
+  photoUrl       String?
+  message        String?
+  payMethod      PaymentMethod? // what the visitor says they paid (not a real payment)
+  payReference   String?
+  payAmount      Int?
+  rejectReason   String?
+  reviewedById   String?
+  reviewedBy     User?             @relation("ApplicationReviewedBy", fields: [reviewedById], references: [id], onDelete: SetNull)
+  reviewedAt     DateTime?
+  studentId      String? // set on Approve or Link to existing student
+  student        Student?          @relation(fields: [studentId], references: [id], onDelete: SetNull)
+  createdAt      DateTime          @default(now())
+
+  courses ApplicationCourse[]
+
+  @@unique([tenantId, reference])
+  @@index([tenantId, status, createdAt])
+  @@index([tenantId, guardianMobile])
+  @@map("applications")
+}
+
+model ApplicationCourse {
+  id               String      @id @default(cuid())
+  tenantId         String
+  tenant           Tenant      @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  applicationId    String
+  application      Application @relation(fields: [applicationId], references: [id], onDelete: Cascade)
+  courseId         String
+  course           Course      @relation(fields: [courseId], references: [id], onDelete: Restrict)
+  preferredBatchId String?
+  preferredBatch   Batch?      @relation(fields: [preferredBatchId], references: [id], onDelete: SetNull)
+
+  @@unique([applicationId, courseId])
+  @@index([tenantId, courseId])
+  @@map("application_courses")
+}
+
+model Enquiry {
+  id                 String        @id @default(cuid())
+  tenantId           String
+  tenant             Tenant        @relation(fields: [tenantId], references: [id], onDelete: Restrict)
+  name               String
+  mobile             String
+  courseId           String? // null = "Not sure yet"
+  course             Course?       @relation(fields: [courseId], references: [id], onDelete: SetNull)
+  message            String
+  status             EnquiryStatus @default(NEW)
+  convertedStudentId String?
+  convertedStudent   Student?      @relation(fields: [convertedStudentId], references: [id], onDelete: SetNull)
+  createdAt          DateTime      @default(now())
+
+  notes EnquiryNote[]
+
+  @@index([tenantId, status, createdAt])
+  @@map("enquiries")
+}
+
+model EnquiryNote {
+  id        String   @id @default(cuid())
+  tenantId  String
+  tenant    Tenant   @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  enquiryId String
+  enquiry   Enquiry  @relation(fields: [enquiryId], references: [id], onDelete: Cascade)
+  authorId  String
+  author    User     @relation(fields: [authorId], references: [id], onDelete: Restrict)
+  text      String
+  createdAt DateTime @default(now())
+
+  @@index([enquiryId, createdAt])
+  @@index([tenantId])
+  @@map("enquiry_notes")
+}
+
+// ----------------------------------------------------------------------------
+// Enrolments, fees, discounts, payments
+// ----------------------------------------------------------------------------
+
+model Enrolment {
+  id           String          @id @default(cuid())
+  tenantId     String
+  tenant       Tenant          @relation(fields: [tenantId], references: [id], onDelete: Restrict)
+  studentId    String
+  student      Student         @relation(fields: [studentId], references: [id], onDelete: Restrict)
+  courseId     String
+  course       Course          @relation(fields: [courseId], references: [id], onDelete: Restrict)
+  batchId      String
+  batch        Batch           @relation(fields: [batchId], references: [id], onDelete: Restrict)
+  status       EnrolmentStatus @default(ACTIVE)
+  startDate    DateTime        @db.Date
+  endDate      DateTime?       @db.Date
+  statusReason String? // required when DROPPED
+  createdAt    DateTime        @default(now())
+  updatedAt    DateTime        @updatedAt
+
+  feeLines    FeeLine[]
+  discounts   Discount[]
+  attendances Attendance[]
+  results     ExamResult[]
+
+  @@index([tenantId, studentId])
+  @@index([tenantId, batchId, status])
+  @@index([tenantId, courseId, status])
+  @@map("enrolments")
+}
+
+model FeeLine {
+  id             String    @id @default(cuid())
+  tenantId       String
+  tenant         Tenant    @relation(fields: [tenantId], references: [id], onDelete: Restrict)
+  enrolmentId    String
+  enrolment      Enrolment @relation(fields: [enrolmentId], references: [id], onDelete: Restrict)
+  kind           FeeKind
+  label          String // "Monthly fee — Jan 2027"
+  periodMonth    String? // "2027-01" for MONTHLY lines, null otherwise
+  amount         Int // gross, whole taka
+  discountAmount Int       @default(0) // sum of discounts applied to this line
+  createdAt      DateTime  @default(now())
+
+  discounts   Discount[]
+  allocations PaymentAllocation[]
+
+  // net = amount - discountAmount
+  // due = net - SUM(allocations.amount WHERE payment.status = 'VERIFIED')
+  @@unique([enrolmentId, kind, periodMonth]) // stops duplicate monthly dues
+  @@index([tenantId, enrolmentId])
+  @@index([tenantId, periodMonth])
+  @@map("fee_lines")
+}
+
+model Discount {
+  id          String        @id @default(cuid())
+  tenantId    String
+  tenant      Tenant        @relation(fields: [tenantId], references: [id], onDelete: Restrict)
+  enrolmentId String
+  enrolment   Enrolment     @relation(fields: [enrolmentId], references: [id], onDelete: Restrict)
+  scope       DiscountScope
+  feeLineId   String? // set when scope = ONE_LINE
+  feeLine     FeeLine?      @relation(fields: [feeLineId], references: [id], onDelete: Restrict)
+  type        DiscountType
+  value       Int // taka, or percent (1..100)
+  reason      String
+  givenById   String
+  givenBy     User          @relation(fields: [givenById], references: [id], onDelete: Restrict)
+  createdAt   DateTime      @default(now())
+
+  @@index([tenantId, createdAt])
+  @@index([enrolmentId])
+  @@map("discounts")
+}
+
+model Payment {
+  id           String        @id @default(cuid())
+  tenantId     String
+  tenant       Tenant        @relation(fields: [tenantId], references: [id], onDelete: Restrict)
+  studentId    String
+  student      Student       @relation(fields: [studentId], references: [id], onDelete: Restrict)
+  method       PaymentMethod
+  amount       Int
+  paidOn       DateTime      @db.Date
+  reference    String? // required for BANK / BKASH / NAGAD (checked in the app)
+  note         String?
+  status       PaymentStatus
+  receiptNo    String? // R-2027-000123, set when VERIFIED
+  receiptAt    DateTime?
+  recordedById String
+  recordedBy   User          @relation("PaymentRecordedBy", fields: [recordedById], references: [id], onDelete: Restrict)
+  verifiedById String?
+  verifiedBy   User?         @relation("PaymentVerifiedBy", fields: [verifiedById], references: [id], onDelete: SetNull)
+  verifiedAt   DateTime?
+  rejectReason String?
+  voidedById   String?
+  voidedBy     User?         @relation("PaymentVoidedBy", fields: [voidedById], references: [id], onDelete: SetNull)
+  voidedAt     DateTime?
+  voidReason   String?
+  createdAt    DateTime      @default(now())
+
+  allocations PaymentAllocation[]
+
+  @@unique([tenantId, receiptNo])
+  @@unique([tenantId, method, reference]) // blocks a reused bKash/bank reference
+  @@index([tenantId, status, paidOn])
+  @@index([tenantId, studentId])
+  @@map("payments")
+}
+
+model PaymentAllocation {
+  id        String  @id @default(cuid())
+  tenantId  String
+  tenant    Tenant  @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  paymentId String
+  payment   Payment @relation(fields: [paymentId], references: [id], onDelete: Restrict)
+  feeLineId String
+  feeLine   FeeLine @relation(fields: [feeLineId], references: [id], onDelete: Restrict)
+  amount    Int
+
+  @@unique([paymentId, feeLineId])
+  @@index([tenantId, feeLineId])
+  @@map("payment_allocations")
+}
+
+// ----------------------------------------------------------------------------
+// Attendance
+// ----------------------------------------------------------------------------
+
+model AttendanceSheet {
+  id        String   @id @default(cuid())
+  tenantId  String
+  tenant    Tenant   @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  batchId   String
+  batch     Batch    @relation(fields: [batchId], references: [id], onDelete: Restrict)
+  date      DateTime @db.Date
+  savedById String
+  savedBy   User     @relation(fields: [savedById], references: [id], onDelete: Restrict)
+  savedAt   DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@unique([batchId, date]) // "saved by X at time" banner + dashboard "not marked"
+  @@index([tenantId, date])
+  @@map("attendance_sheets")
+}
+
+model Attendance {
+  id          String           @id @default(cuid())
+  tenantId    String
+  tenant      Tenant           @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  enrolmentId String
+  enrolment   Enrolment        @relation(fields: [enrolmentId], references: [id], onDelete: Restrict)
+  batchId     String // batch at the time (kept after a batch change)
+  batch       Batch            @relation(fields: [batchId], references: [id], onDelete: Restrict)
+  date        DateTime         @db.Date
+  status      AttendanceStatus
+  note        String?
+  markedById  String
+  markedBy    User             @relation(fields: [markedById], references: [id], onDelete: Restrict)
+  createdAt   DateTime         @default(now())
+  updatedAt   DateTime         @updatedAt
+
+  @@unique([enrolmentId, date])
+  @@index([tenantId, batchId, date])
+  @@map("attendances")
+}
+
+// ----------------------------------------------------------------------------
+// Exams and results
+// ----------------------------------------------------------------------------
+
+model Exam {
+  id                String     @id @default(cuid())
+  tenantId          String
+  tenant            Tenant     @relation(fields: [tenantId], references: [id], onDelete: Restrict)
+  name              String
+  courseId          String
+  course            Course     @relation(fields: [courseId], references: [id], onDelete: Restrict)
+  batchId           String? // null = all batches of the course
+  batch             Batch?     @relation(fields: [batchId], references: [id], onDelete: SetNull)
+  subject           String?
+  examDate          DateTime   @db.Date
+  totalMarks        Decimal    @db.Decimal(6, 1)
+  passMarks         Decimal?   @db.Decimal(6, 1)
+  allowPublicLookup Boolean    @default(true)
+  status            ExamStatus @default(DRAFT)
+  publishedAt       DateTime?
+  publishedById     String?
+  publishedBy       User?      @relation(fields: [publishedById], references: [id], onDelete: SetNull)
+  createdAt         DateTime   @default(now())
+  updatedAt         DateTime   @updatedAt
+
+  results ExamResult[]
+
+  @@index([tenantId, status, examDate])
+  @@index([tenantId, courseId])
+  @@map("exams")
+}
+
+model ExamResult {
+  id          String    @id @default(cuid())
+  tenantId    String
+  tenant      Tenant    @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  examId      String
+  exam        Exam      @relation(fields: [examId], references: [id], onDelete: Cascade)
+  studentId   String
+  student     Student   @relation(fields: [studentId], references: [id], onDelete: Restrict)
+  enrolmentId String
+  enrolment   Enrolment @relation(fields: [enrolmentId], references: [id], onDelete: Restrict)
+  marks       Decimal?  @db.Decimal(6, 1) // null = not entered yet
+  isAbsent    Boolean   @default(false)
+  updatedAt   DateTime  @updatedAt
+
+  @@unique([examId, studentId])
+  @@index([tenantId, studentId])
+  @@map("exam_results")
+}
+
+// ----------------------------------------------------------------------------
+// Notices
+// ----------------------------------------------------------------------------
+
+model Notice {
+  id          String         @id @default(cuid())
+  tenantId    String
+  tenant      Tenant         @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  title       String
+  category    NoticeCategory
+  body        String
+  audience    NoticeAudience
+  status      NoticeStatus   @default(DRAFT)
+  publishAt   DateTime? // visible when status = PUBLISHED and publishAt <= now
+  expiresAt   DateTime?
+  isPinned    Boolean        @default(false)
+  createdById String
+  createdBy   User           @relation(fields: [createdById], references: [id], onDelete: Restrict)
+  createdAt   DateTime       @default(now())
+  updatedAt   DateTime       @updatedAt
+
+  targets NoticeTarget[]
+  reads   NoticeRead[]
+
+  @@index([tenantId, status, publishAt])
+  @@map("notices")
+}
+
+model NoticeTarget {
+  id       String  @id @default(cuid())
+  tenantId String
+  tenant   Tenant  @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  noticeId String
+  notice   Notice  @relation(fields: [noticeId], references: [id], onDelete: Cascade)
+  courseId String? // audience = COURSES
+  course   Course? @relation(fields: [courseId], references: [id], onDelete: Cascade)
+  batchId  String? // audience = BATCHES
+  batch    Batch?  @relation(fields: [batchId], references: [id], onDelete: Cascade)
+
+  @@index([noticeId])
+  @@index([tenantId, courseId])
+  @@index([tenantId, batchId])
+  @@map("notice_targets")
+}
+
+model NoticeRead {
+  tenantId String
+  tenant   Tenant   @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  userId   String
+  user     User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  noticeId String
+  notice   Notice   @relation(fields: [noticeId], references: [id], onDelete: Cascade)
+  readAt   DateTime @default(now())
+
+  @@id([userId, noticeId])
+  @@index([tenantId])
+  @@map("notice_reads")
+}
+
+// ----------------------------------------------------------------------------
+// Imports, audit, counters, rate limits, backups
+// ----------------------------------------------------------------------------
+
+model ImportJob {
+  id                 String       @id @default(cuid())
+  tenantId           String
+  tenant             Tenant       @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  createdById        String
+  createdBy          User         @relation(fields: [createdById], references: [id], onDelete: Restrict)
+  status             ImportStatus @default(CHECKED)
+  fileName           String
+  totalRows          Int
+  okRows             Int          @default(0)
+  warningRows        Int          @default(0)
+  errorRows          Int          @default(0)
+  createdCount       Int          @default(0)
+  skipAdmissionFee   Boolean      @default(true) // [CONFIRM] Guide 12, decision 2
+  previewJson        Json? // per-row result shown in the preview table
+  credentialsBlob    Bytes? // ENCRYPTED temp passwords + PINs; deleted after one download or after 24 h
+  credentialsTakenAt DateTime?
+  createdAt          DateTime     @default(now())
+
+  @@index([tenantId, createdAt])
+  @@map("import_jobs")
+}
+
+model AuditLog {
+  id         String   @id @default(cuid())
+  tenantId   String? // the affected coaching; null only for platform-wide actions
+  tenant     Tenant?  @relation(fields: [tenantId], references: [id], onDelete: SetNull)
+  actorId    String?
+  actor      User?    @relation(fields: [actorId], references: [id], onDelete: SetNull)
+  actorLabel String // name at the time, kept even if the user is removed
+  action     String // e.g. payment.verify, student.reset_password
+  entityType String?
+  entityId   String?
+  details    Json? // old / new values
+  ip         String?
+  createdAt  DateTime @default(now())
+
+  @@index([tenantId, createdAt])
+  @@index([tenantId, action, createdAt])
+  @@index([actorId, createdAt])
+  @@map("audit_logs")
+}
+
+model Counter {
+  tenantId String
+  tenant   Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  key      String // "STUDENT-2027", "APP-2027", "RECEIPT-2027"
+  value    Int    @default(0)
+
+  @@id([tenantId, key])
+  @@map("counters")
+}
+
+model RateLimit {
+  key         String    @id // "login:ip:1.2.3.4", "result:sid:ABC-27-0001"
+  count       Int       @default(0)
+  windowStart DateTime  @default(now())
+  lockedUntil DateTime?
+  updatedAt   DateTime  @updatedAt
+
+  @@index([updatedAt])
+  @@map("rate_limits")
+}
+
+model BackupRun {
+  id         String    @id @default(cuid())
+  startedAt  DateTime  @default(now())
+  finishedAt DateTime?
+  ok         Boolean?
+  sizeBytes  BigInt?
+  note       String?
+
+  @@index([startedAt])
+  @@map("backup_runs")
+}
+
+model IdempotencyKey {
+  id        String   @id @default(cuid())
+  tenantId  String
+  userId    String
+  key       String
+  action    String
+  createdAt DateTime @default(now())
+
+  @@unique([tenantId, userId, key])
+  @@index([createdAt])
+  @@map("idempotency_keys")
+}
